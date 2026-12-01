@@ -1,13 +1,15 @@
 // The market page's transactions, sent to a local validator running build/lean_amm.so:
-//   solana-test-validator --bpf-program <PROGRAM> build/lean_amm.so ...   then   node test/e2e.mjs <RPC> <PROGRAM>
+//   solana-test-validator --bpf-program <PROGRAM> build/lean_amm.so ...   then   node test/e2e.mjs <RPC> <PROGRAM> [WALLET KEYPAIR FILE]
 import { Connection, Keypair, LAMPORTS_PER_SOL, PublicKey, SystemProgram, Transaction, TransactionInstruction } from "@solana/web3.js";
 import { Buffer } from "buffer";
+import { readFileSync } from "fs";
 import * as amm from "../src/amm.js";
 
-const [rpc, programId] = process.argv.slice(2);
+const [rpc, programId, walletFile] = process.argv.slice(2);
 const connection = new Connection(rpc, "confirmed");
 const program = new PublicKey(programId);
-const user = Keypair.generate();
+// a funded wallet's keypair file, if given, for a validator whose faucet does not answer
+const user = walletFile ? Keypair.fromSecretKey(Uint8Array.from(JSON.parse(readFileSync(walletFile, "utf8")))) : Keypair.generate();
 const sign = async (tx) => { tx.partialSign(user); return connection.sendRawTransaction(tx.serialize()); };
 const send = (built) => amm.send(connection, user.publicKey, built, sign);
 let failed = 0;
@@ -31,8 +33,10 @@ async function mint(decimals, amount) {
 
 async function pool(p) { return amm.withPrograms(connection, (await amm.fetchPools(connection, program)).find((x) => x.address.equals(p))); }
 
-const sig = await connection.requestAirdrop(user.publicKey, 100 * LAMPORTS_PER_SOL);
-await connection.confirmTransaction(sig, "confirmed");
+if (!walletFile) {
+  const sig = await connection.requestAirdrop(user.publicKey, 100 * LAMPORTS_PER_SOL);
+  await connection.confirmTransaction(sig, "confirmed");
+}
 
 for (const label of ["two tokens", "SOL and a token"]) {
   const mintA = label === "two tokens" ? await mint(6, 10_000_000_000n) : amm.WSOL;

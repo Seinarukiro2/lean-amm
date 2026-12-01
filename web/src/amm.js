@@ -5,6 +5,7 @@
 import {
   ComputeBudgetProgram, Keypair, PublicKey, SystemProgram, Transaction, TransactionInstruction,
 } from "@solana/web3.js";
+import { sha256 } from "@noble/hashes/sha256";
 import { Buffer } from "buffer";
 
 export const TOKEN = new PublicKey("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
@@ -16,11 +17,37 @@ export const MAGIC = Buffer.from("LEANAMM1");
 export const LOCKED = 1000n;
 export const FEES = [1, 5, 30, 100]; // hundredths of a percent: 0.01%, 0.05%, 0.3%, 1%
 
+// ------------------------------------------------------------------ lean-token
+
+// lean-token is SPL Token written in Lean: the same instructions and account layouts under its own
+// address, which `config.js` gives (the program is built for one deployment of it). The associated
+// token account program serves SPL Token and Token-2022 only, so a lean-token account is an account
+// derived from its owner and a seed instead: found without a search, and made by its owner.
+export const lean = {
+  program: null, // lean-token's address, if this market trades its tokens
+  present: new Set(), // the lean-token accounts known to exist: unlike an associated account, one is made only once
+};
+export const useLeanToken = (address) => { lean.program = address ? new PublicKey(address) : null; };
+export const isLean = (tokenProgram) => !!lean.program && lean.program.equals(tokenProgram);
+/** Notes which of these accounts exist (`infos` as `getMultipleAccountsInfo` gives them). */
+export function notePresent(addresses, infos) {
+  addresses.forEach((a, k) => { if (infos[k]) lean.present.add(a.toBase58()); else lean.present.delete(a.toBase58()); });
+}
+/** Rent for a token account's 165 bytes. */
+export const TOKEN_ACCOUNT_RENT = 2_039_280;
+
+const withSeed = (base, seed, owner) => new PublicKey(sha256(Buffer.concat([base.toBuffer(), Buffer.from(seed), owner.toBuffer()])));
+const seedFor = (address, tag = "") => address.toBase58().slice(0, 32 - tag.length) + tag;
+
 // ------------------------------------------------------------------ addresses
 
 export const authority = (program, pool) => PublicKey.findProgramAddressSync([Buffer.from("auth"), pool.toBuffer()], program);
 export const ataOf = (owner, mint, tokenProgram) =>
   PublicKey.findProgramAddressSync([owner.toBuffer(), tokenProgram.toBuffer(), mint.toBuffer()], ATA)[0];
+/** The token account of `owner` for `mint`: the associated one, or for lean-token the one derived from
+ * the owner with the mint as the seed. */
+export const tokenAccountOf = (owner, mint, tokenProgram) =>
+  isLean(tokenProgram) ? withSeed(owner, seedFor(mint), tokenProgram) : ataOf(owner, mint, tokenProgram);
 
 // ------------------------------------------------------------------ the pool account
 
@@ -132,6 +159,21 @@ export const createAtaIx = (payer, owner, mint, tokenProgram) => new Transaction
   keys: [meta(payer, true, true), meta(ataOf(owner, mint, tokenProgram), true), meta(owner, false), meta(mint, false),
     meta(SystemProgram.programId, false), meta(tokenProgram, false)],
 });
+const initAccountIx = (account, mint, owner, tokenProgram) => new TransactionInstruction({
+  programId: tokenProgram, data: Buffer.concat([Buffer.from([18]), owner.toBuffer()]), keys: [meta(account, true), meta(mint, false)],
+});
+/** A lean-token account for `mint`, of `owner`, at the address derived from `payer` and `seed`. */
+function leanAccountIxs(payer, seed, mint, owner) {
+  const account = withSeed(payer, seed, lean.program);
+  return [SystemProgram.createAccountWithSeed({
+    fromPubkey: payer, newAccountPubkey: account, basePubkey: payer, seed, lamports: TOKEN_ACCOUNT_RENT, space: 165, programId: lean.program,
+  }), initAccountIx(account, mint, owner, lean.program)];
+}
+/** Instructions that make sure `user` has a token account for `mint`. */
+export function ensureAccountIxs(user, mint, tokenProgram) {
+  if (!isLean(tokenProgram)) return [createAtaIx(user, user, mint, tokenProgram)];
+  return lean.present.has(tokenAccountOf(user, mint, tokenProgram).toBase58()) ? [] : leanAccountIxs(user, seedFor(mint), mint, user);
+}
 const syncNativeIx = (account) => new TransactionInstruction({ programId: TOKEN, data: Buffer.from([17]), keys: [meta(account, true)] });
 const closeIx = (account, owner) => new TransactionInstruction({
   programId: TOKEN, data: Buffer.from([9]), keys: [meta(account, true), meta(owner, true), meta(owner, false, true)],
@@ -150,9 +192,9 @@ export async function withPrograms(connection, pool) {
   return { ...pool, progA: a.owner, progB: b.owner };
 }
 
-/** The user's token accounts for a pool (associated ones; wrapped SOL for SOL). */
+/** The user's token accounts for a pool (associated ones, or lean-token's; wrapped SOL for SOL). */
 export const userAccounts = (p, user) => ({
-  a: ataOf(user, p.mintA, p.progA), b: ataOf(user, p.mintB, p.progB), lp: ataOf(user, p.lpMint, TOKEN),
+  a: tokenAccountOf(user, p.mintA, p.progA), b: tokenAccountOf(user, p.mintB, p.progB), lp: ataOf(user, p.lpMint, TOKEN),
 });
 
 function budget(units, microLamports) {
@@ -172,7 +214,7 @@ export function swapTx(program, p, user, aToB, amountIn, minOut, priority = 0) {
   const [mintIn, mintOut, progOut, accIn] = aToB ? [p.mintA, p.mintB, p.progB, accs.a] : [p.mintB, p.mintA, p.progA, accs.b];
   const tx = new Transaction().add(...budget(80_000, priority));
   if (mintIn.equals(WSOL)) tx.add(...wrap(user, accIn, amountIn));
-  tx.add(createAtaIx(user, user, mintOut, progOut));
+  for (const ix of ensureAccountIxs(user, mintOut, progOut)) tx.add(ix);
   tx.add(swapIx(program, p, user, accs, aToB, amountIn, minOut));
   if (mintIn.equals(WSOL) || mintOut.equals(WSOL)) tx.add(closeIx(ataOf(user, WSOL, TOKEN), user));
   return { tx, signers: [] };
@@ -192,7 +234,7 @@ export function depositTx(program, p, user, maxA, maxB, minShares, priority = 0)
 export function withdrawTx(program, p, user, shares, minA, minB, priority = 0) {
   const accs = userAccounts(p, user);
   const tx = new Transaction().add(...budget(120_000, priority));
-  tx.add(createAtaIx(user, user, p.mintA, p.progA), createAtaIx(user, user, p.mintB, p.progB));
+  for (const ix of [...ensureAccountIxs(user, p.mintA, p.progA), ...ensureAccountIxs(user, p.mintB, p.progB)]) tx.add(ix);
   tx.add(withdrawIx(program, p, user, accs, shares, minA, minB));
   if (p.mintA.equals(WSOL) || p.mintB.equals(WSOL)) tx.add(closeIx(ataOf(user, WSOL, TOKEN), user));
   return { tx, signers: [] };
@@ -200,16 +242,20 @@ export function withdrawTx(program, p, user, shares, minA, minB, priority = 0) {
 
 /** Opening a pool of `mintA` and `mintB` with a fee of `fee`: a new pool account and LP mint (keypairs
  * made here, which sign this transaction once and are then of no use), the vaults as associated token
- * accounts of the pool's authority, and the program's OpenPool. Returns the pool as it will be. */
+ * accounts of the pool's authority (for lean-token, accounts derived from the payer and the pool),
+ * and the program's OpenPool. Returns the pool as it will be. */
 export async function openPoolTx(connection, program, payer, mintA, mintB, fee, priority = 0) {
   const [infoA, infoB] = await connection.getMultipleAccountsInfo([mintA, mintB]);
   if (!infoA || !infoB) throw new Error("no such mint");
   const poolKey = Keypair.generate();
   const lpKey = Keypair.generate();
   const [auth, bump] = authority(program, poolKey.publicKey);
+  const vaultSeed = (side) => seedFor(poolKey.publicKey, side);
+  const vaultOf = (mint, prog, side) => (isLean(prog) ? withSeed(payer, vaultSeed(side), prog) : ataOf(auth, mint, prog));
+  const vaultIxs = (mint, prog, side) => (isLean(prog) ? leanAccountIxs(payer, vaultSeed(side), mint, auth) : [createAtaIx(payer, auth, mint, prog)]);
   const p = {
     address: poolKey.publicKey, auth, bump, fee, mintA, mintB, progA: infoA.owner, progB: infoB.owner,
-    vaultA: ataOf(auth, mintA, infoA.owner), vaultB: ataOf(auth, mintB, infoB.owner), lpMint: lpKey.publicKey,
+    vaultA: vaultOf(mintA, infoA.owner, "a"), vaultB: vaultOf(mintB, infoB.owner, "b"), lpMint: lpKey.publicKey,
     decA: infoA.data[44], decB: infoB.data[44], resA: 0n, resB: 0n, shares: 0n,
   };
   const [poolRent, mintRent] = await Promise.all([
@@ -218,7 +264,7 @@ export async function openPoolTx(connection, program, payer, mintA, mintB, fee, 
     SystemProgram.createAccount({ fromPubkey: payer, newAccountPubkey: poolKey.publicKey, lamports: poolRent, space: POOL_SIZE, programId: program }),
     SystemProgram.createAccount({ fromPubkey: payer, newAccountPubkey: lpKey.publicKey, lamports: mintRent, space: 82, programId: TOKEN }),
     initMintIx(lpKey.publicKey, 9, auth),
-    createAtaIx(payer, auth, mintA, p.progA), createAtaIx(payer, auth, mintB, p.progB),
+    ...vaultIxs(mintA, p.progA, "a"), ...vaultIxs(mintB, p.progB, "b"),
     openPoolIx(program, p));
   return { tx, signers: [poolKey, lpKey], pool: p };
 }

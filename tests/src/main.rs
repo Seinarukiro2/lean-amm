@@ -18,6 +18,8 @@ use {
 
 const TOKEN: Address = address!("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
 const TOKEN_2022: Address = address!("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb");
+/// lean-token, at the address `LeanAmm/Program.lean` knows it by.
+const LEAN_TOKEN: Address = address!("LeanToken1111111111111111111111111111111111");
 const ATA: Address = address!("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL");
 const SYSTEM: Address = address!("11111111111111111111111111111111");
 const LOCKED: u64 = 1000;
@@ -56,6 +58,14 @@ fn mul_div_ceil(a: u64, b: u64, d: u64) -> u64 {
 
 // ---------------------------------------------------------------- the chain
 
+/// lean-token's program: `LEAN_TOKEN_SO`, or the build of a checkout next to this one.
+fn lean_token() -> Vec<u8> {
+    let path = std::env::var("LEAN_TOKEN_SO").map(std::path::PathBuf::from).unwrap_or_else(|_| {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../lean-token/build/lean_token.so")
+    });
+    std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e} (build lean-token, or set LEAN_TOKEN_SO)", path.display()))
+}
+
 struct Chain {
     svm: LiteSVM,
     payer: Keypair,
@@ -68,6 +78,7 @@ impl Chain {
         let payer = Keypair::new();
         let program = Address::new_unique();
         svm.add_program(program, so).expect("the program does not load");
+        svm.add_program(LEAN_TOKEN, &lean_token()).expect("lean-token does not load");
         svm.airdrop(&payer.pubkey(), 100_000_000_000).unwrap();
         Chain { svm, payer, program }
     }
@@ -119,8 +130,22 @@ impl Chain {
         self.mint_with(prog, decimals, &authority, None, &[])
     }
 
-    /// The associated token account of `owner` for `mint`, made by the ATA program.
+    /// A token account of `owner` for `mint`: the associated one, made by the ATA program, where there is one.
     fn ata(&mut self, prog: Address, mint: &Address, owner: &Address) -> Address {
+        // The ATA program serves SPL Token and Token-2022 only: a lean-token account is made directly.
+        if prog == LEAN_TOKEN {
+            let account = Address::new_unique();
+            self.svm.set_account(account, Account { lamports: 10_000_000, data: vec![0; 165], owner: prog, ..Default::default() }).unwrap();
+            let mut data = vec![18u8];
+            data.extend_from_slice(owner.as_ref());
+            let ix = Instruction {
+                program_id: prog,
+                accounts: vec![AccountMeta::new(account, false), AccountMeta::new_readonly(*mint, false)],
+                data,
+            };
+            self.send(&[ix], &[]).expect("the lean-token account is not made");
+            return account;
+        }
         let (ata, _) = Address::find_program_address(&[owner.as_ref(), prog.as_ref(), mint.as_ref()], &ATA);
         let ix = Instruction {
             program_id: ATA,
@@ -165,6 +190,7 @@ struct Pool {
     mint_b: Address,
     prog_a: Address,
     prog_b: Address,
+    prog_lp: Address,
     vault_a: Address,
     vault_b: Address,
     lp_mint: Address,
@@ -192,7 +218,7 @@ fn open_ix(c: &Chain, p: &Pool, bump: u8, fee: u16, auth: &Address, vaults: (&Ad
             AccountMeta::new_readonly(*vaults.1, false),
             AccountMeta::new_readonly(*lp_mint, false),
             AccountMeta::new_readonly(SYSTEM, false),
-            AccountMeta::new_readonly(TOKEN, false),
+            AccountMeta::new_readonly(p.prog_lp, false),
             AccountMeta::new_readonly(p.prog_a, false),
             AccountMeta::new_readonly(p.prog_b, false),
         ],
@@ -219,7 +245,7 @@ fn liquidity_ix(c: &Chain, p: &Pool, u: &User, op: u8, x: u64, y: u64, z: u64) -
             AccountMeta::new(u.b, false),
             AccountMeta::new(p.lp_mint, false),
             AccountMeta::new(u.lp, false),
-            AccountMeta::new_readonly(TOKEN, false),
+            AccountMeta::new_readonly(p.prog_lp, false),
             AccountMeta::new_readonly(p.prog_a, false),
             AccountMeta::new_readonly(p.prog_b, false),
         ],
@@ -257,6 +283,11 @@ fn swap_ix(c: &Chain, p: &Pool, u: &User, a_to_b: bool, amount: u64, min_out: u6
 
 /// Mints and accounts for a pool of `prog_a` and `prog_b` tokens (not opened yet).
 fn prepare(c: &mut Chain, prog_a: Address, prog_b: Address, fee: u64, mint_a: Option<Address>, mint_b: Option<Address>) -> (Pool, Keypair) {
+    prepare_lp(c, prog_a, prog_b, TOKEN, fee, mint_a, mint_b)
+}
+
+/// The same, with the LP token a token of `prog_lp`.
+fn prepare_lp(c: &mut Chain, prog_a: Address, prog_b: Address, prog_lp: Address, fee: u64, mint_a: Option<Address>, mint_b: Option<Address>) -> (Pool, Keypair) {
     let key = Keypair::new();
     c.svm.set_account(key.pubkey(), Account { lamports: 10_000_000, data: vec![0; 256], owner: c.program, ..Default::default() }).unwrap();
     let (auth, bump) = Address::find_program_address(&[b"auth", key.pubkey().as_ref()], &c.program);
@@ -264,8 +295,8 @@ fn prepare(c: &mut Chain, prog_a: Address, prog_b: Address, fee: u64, mint_a: Op
     let mint_b = mint_b.unwrap_or_else(|| c.mint(prog_b, 9));
     let vault_a = c.ata(prog_a, &mint_a, &auth);
     let vault_b = c.ata(prog_b, &mint_b, &auth);
-    let lp_mint = c.mint_with(TOKEN, 9, &auth, None, &[]);
-    (Pool { key: key.pubkey(), auth, bump, mint_a, mint_b, prog_a, prog_b, vault_a, vault_b, lp_mint, fee }, key)
+    let lp_mint = c.mint_with(prog_lp, 9, &auth, None, &[]);
+    (Pool { key: key.pubkey(), auth, bump, mint_a, mint_b, prog_a, prog_b, prog_lp, vault_a, vault_b, lp_mint, fee }, key)
 }
 
 fn open(c: &mut Chain, p: &Pool, key: &Keypair) -> Result<u64, String> {
@@ -278,7 +309,7 @@ fn user(c: &mut Chain, p: &Pool, a: u64, b: u64) -> User {
     c.svm.airdrop(&key.pubkey(), 1_000_000_000).unwrap();
     let ua = c.ata(p.prog_a, &p.mint_a, &key.pubkey());
     let ub = c.ata(p.prog_b, &p.mint_b, &key.pubkey());
-    let ul = c.ata(TOKEN, &p.lp_mint, &key.pubkey());
+    let ul = c.ata(p.prog_lp, &p.lp_mint, &key.pubkey());
     c.fund(p.prog_a, &p.mint_a, &ua, a);
     c.fund(p.prog_b, &p.mint_b, &ub, b);
     User { key, a: ua, b: ub, lp: ul }
@@ -323,8 +354,12 @@ impl Report {
 // ---------------------------------------------------------------- the tests
 
 fn lifecycle(r: &mut Report, so: &[u8], prog_a: Address, prog_b: Address, label: &str) {
+    lifecycle_lp(r, so, prog_a, prog_b, TOKEN, label)
+}
+
+fn lifecycle_lp(r: &mut Report, so: &[u8], prog_a: Address, prog_b: Address, prog_lp: Address, label: &str) {
     let mut c = Chain::new(so);
-    let (p, key) = prepare(&mut c, prog_a, prog_b, 30, None, None);
+    let (p, key) = prepare_lp(&mut c, prog_a, prog_b, prog_lp, 30, None, None);
     let cu = open(&mut c, &p, &key);
     r.check(&format!("{label}: a pool opens"), cu.is_ok(), format!("{cu:?} units"));
     let alice = user(&mut c, &p, 10_000_000_000, 50_000_000_000_000);
@@ -556,6 +591,9 @@ fn main() {
     lifecycle(&mut r, &so, TOKEN, TOKEN, "SPL Token pair");
     lifecycle(&mut r, &so, TOKEN_2022, TOKEN, "Token-2022 / SPL Token pair");
     lifecycle(&mut r, &so, TOKEN_2022, TOKEN_2022, "Token-2022 pair");
+    lifecycle(&mut r, &so, LEAN_TOKEN, TOKEN, "lean-token / SPL Token pair");
+    lifecycle(&mut r, &so, LEAN_TOKEN, LEAN_TOKEN, "lean-token pair");
+    lifecycle_lp(&mut r, &so, LEAN_TOKEN, LEAN_TOKEN, LEAN_TOKEN, "lean-token pair and LP token");
     attacks(&mut r, &so);
     random_run(&mut r, &so, 2000);
     println!("\n{} passed, {} failed", r.passed, r.failed);

@@ -23,6 +23,9 @@ export const TRUSTED = {
   "2b1kV6DkPAnxd5ixfnxCpjxmKwqjjaYmCZfHsFu24GXo": "PYUSD",
 };
 export const POPULAR = Object.keys(TRUSTED);
+/** More mints to show by name alone: those `config.js` names (`tokens: { <mint>: <symbol> }`), which
+ * Jupiter may not list. Not added to the popular ones. */
+export function vouch(named) { Object.assign(TRUSTED, named || {}); }
 
 const cache = new Map(); // mint → info
 const unknown = new Set(); // mints Jupiter does not list: not asked about again
@@ -105,12 +108,31 @@ export async function prices(mints) {
   return out;
 }
 
+/** The user's lean-token balances. An RPC node does not parse lean-token's accounts, so they are read
+ * as bytes: the layouts are SPL Token's. */
+async function leanTokens(connection, owner) {
+  if (!amm.lean.program) return [];
+  const accounts = await connection.getProgramAccounts(amm.lean.program, {
+    filters: [{ dataSize: 165 }, { memcmp: { offset: 32, bytes: owner.toBase58() } }],
+  });
+  const held = new Map();
+  for (const { account } of accounts) {
+    const mint = new PublicKey(account.data.subarray(0, 32)).toBase58();
+    const amount = account.data.readBigUInt64LE(64);
+    if (amount > 0n) held.set(mint, (held.get(mint) || 0n) + amount);
+  }
+  const mints = [...held.keys()];
+  const infos = mints.length ? await connection.getMultipleAccountsInfo(mints.map((m) => new PublicKey(m))) : [];
+  return mints.map((mint, k) => ({ mint, amount: held.get(mint), decimals: infos[k]?.data[44] ?? 0 }));
+}
+
 /** The user's tokens: SOL and every token account with a balance, largest value first. */
 export async function walletTokens(connection, owner) {
-  const [sol, classic, t22] = await Promise.all([
+  const [sol, classic, t22, leanHeld] = await Promise.all([
     connection.getBalance(owner),
     connection.getParsedTokenAccountsByOwner(owner, { programId: amm.TOKEN }),
     connection.getParsedTokenAccountsByOwner(owner, { programId: amm.TOKEN_2022 }),
+    leanTokens(connection, owner),
   ]);
   const held = new Map([[SOL, { mint: SOL, amount: BigInt(sol), decimals: 9 }]]);
   for (const a of [...classic.value, ...t22.value]) {
@@ -119,6 +141,7 @@ export async function walletTokens(connection, owner) {
     const prev = held.get(i.mint);
     held.set(i.mint, { mint: i.mint, amount: (prev?.amount || 0n) + BigInt(i.tokenAmount.amount), decimals: i.tokenAmount.decimals });
   }
+  for (const t of leanHeld) held.set(t.mint, t);
   const list = [...held.values()];
   await lookup(list.map((t) => t.mint));
   const value = (t) => (Number(t.amount) / 10 ** t.decimals) * (info(t.mint).usd || 0);
@@ -135,10 +158,11 @@ const NAMES = { 1: "a transfer fee", 6: "frozen-by-default accounts", 9: "non-tr
 export function poolable(account) {
   if (!account) return { ok: false, why: "no such mint on this network" };
   const owner = account.owner.toBase58();
-  if (owner !== amm.TOKEN.toBase58() && owner !== amm.TOKEN_2022.toBase58()) return { ok: false, why: "not a token mint" };
+  if (owner !== amm.TOKEN.toBase58() && owner !== amm.TOKEN_2022.toBase58() && !amm.isLean(account.owner)) return { ok: false, why: "not a token mint" };
   const d = account.data;
   if (d.length < 82 || d[45] !== 1) return { ok: false, why: "not an initialized mint" };
   if (d.length > 82) {
+    if (amm.isLean(account.owner)) return { ok: false, why: "not a mint" };
     if (d.length < 166 || d[165] !== 1) return { ok: false, why: "not a mint" };
     for (let o = 166; o + 4 <= d.length;) {
       const t = d.readUInt16LE(o);

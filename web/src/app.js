@@ -24,6 +24,8 @@ const settings = {
 };
 let connection = new Connection(settings.rpc, "confirmed");
 const program = cfg.program ? new PublicKey(cfg.program) : null;
+amm.useLeanToken(cfg.leanToken);
+tokens.vouch(cfg.tokens);
 const cluster = cfg.cluster || "mainnet-beta";
 const chain = cluster === "mainnet-beta" ? "solana:mainnet" : `solana:${cluster}`;
 const explorer = (kind, id) => cluster === "mainnet-beta" ? `https://solscan.io/${kind}/${id}` : `https://explorer.solana.com/${kind}/${id}?cluster=${cluster === "localnet" ? "custom&customUrl=" + encodeURIComponent(settings.rpc) : cluster}`;
@@ -156,12 +158,13 @@ async function refreshBalances() {
     accs.add(u.a.toBase58()); accs.add(u.b.toBase58()); accs.add(u.lp.toBase58());
   }
   for (const m of [open.a, open.b]) {
-    if (m && open[m === open.a ? "infoA" : "infoB"]) accs.add(amm.ataOf(user, new PublicKey(m), open[m === open.a ? "infoA" : "infoB"].owner).toBase58());
+    if (m && open[m === open.a ? "infoA" : "infoB"]) accs.add(amm.tokenAccountOf(user, new PublicKey(m), open[m === open.a ? "infoA" : "infoB"].owner).toBase58());
   }
   const keys = [...accs].map((a) => new PublicKey(a));
   const map = new Map();
   for (let i = 0; i < keys.length; i += 100) {
     const infos = await connection.getMultipleAccountsInfo(keys.slice(i, i + 100));
+    amm.notePresent(keys.slice(i, i + 100), infos);
     infos.forEach((x, k) => map.set(keys[i + k].toBase58(), x && x.data.length >= 72 ? x.data.readBigUInt64LE(64) : 0n));
   }
   balances = { sol: BigInt(await connection.getBalance(user)), tokens: map };
@@ -172,7 +175,7 @@ async function refreshBalances() {
 function spendableOf(mint, tokenProgram) {
   if (!user) return 0n;
   if (key(mint) === SOL) { const s = balances.sol - 20_000_000n; return s > 0n ? s : 0n; }
-  return balances.tokens.get(amm.ataOf(user, new PublicKey(key(mint)), tokenProgram).toBase58()) || 0n;
+  return balances.tokens.get(amm.tokenAccountOf(user, new PublicKey(key(mint)), tokenProgram).toBase58()) || 0n;
 }
 const spendable = (p, side) => spendableOf(side === "A" ? p.mintA : p.mintB, side === "A" ? p.progA : p.progB);
 const lpHeld = (p) => (user ? balances.tokens.get(amm.userAccounts(p, user).lp.toBase58()) || 0n : 0n);

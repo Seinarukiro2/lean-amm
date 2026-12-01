@@ -89,6 +89,31 @@ abbrev poolSize  : UInt64 := 256
 abbrev maxFee : UInt16 := 1000
 abbrev locked : UInt64 := 1000
 
+/-! ## Token programs -/
+
+/-- lean-token, SPL Token written in Lean 4: the same instructions and the same account layouts under
+an address of its own. These are the words of the address the tests load it at; a deployment has
+another, and the pool is built for it. -/
+abbrev LEAN_TOKEN_W0 : UInt64 := 0x8f5b0240af870805
+abbrev LEAN_TOKEN_W1 : UInt64 := 0x83a730ed83aedbb4
+abbrev LEAN_TOKEN_W2 : UInt64 := 0xcee6715c10070a03
+abbrev LEAN_TOKEN_W3 : UInt64 := 0x000000008c3316cc
+
+@[inline] def isLeanToken (tokProg : AccountView) : SolanaM Bool := do
+  let k := AccountView.keyPtr tokProg
+  return (← loadU64 k 0) == LEAN_TOKEN_W0 && (← loadU64 k 8) == LEAN_TOKEN_W1 &&
+    (← loadU64 k 16) == LEAN_TOKEN_W2 && (← loadU64 k 24) == LEAN_TOKEN_W3
+
+/-- A program whose tokens a pool may hold: SPL Token, Token-2022 or lean-token. -/
+@[noinline] def checkPoolTokenProg (tokProg : AccountView) : SolanaM Unit := do
+  if ← isLeanToken tokProg then return
+  checkTokenOr2022Prog tokProg
+
+/-- A program a pool's LP token may be of: SPL Token or lean-token. -/
+@[noinline] def checkLpTokenProg (tokProg : AccountView) : SolanaM Unit := do
+  if ← isLeanToken tokProg then return
+  checkTokenProg tokProg
+
 /-! ## Checks -/
 
 /-- A token program slot, which may repeat the one at index `i1` or `i2` (`a1`, `a2`). -/
@@ -96,7 +121,7 @@ abbrev locked : UInt64 := 1000
     SolanaM AccountView := do
   let d ← rawLoadU8 acc
   if d == ABI.nonDupMarker then
-    checkTokenOr2022Prog acc
+    checkPoolTokenProg acc
     return acc
   if d == i1 then return a1
   SolanaM.require (d == i2) Err.invalidAccountData
@@ -265,7 +290,7 @@ def withdrawStep (shares resA resB supply minA minB : UInt64) :
   SolanaM.require ((← AccountView.dataLen pool) == poolSize) Err.invalidAccountData
   SolanaM.require ((← loadU64 (AccountView.dataPtr pool) offMagic) == 0) Err.accountAlreadyInitialized
   checkSystemProg sysProg
-  checkTokenProg tokenProg
+  checkLpTokenProg tokenProg
   let bump ← loadU8 ixPtr 1
   let fee ← loadU16 ixPtr 2
   SolanaM.require (fee <= maxFee) Err.invalidArgument
@@ -327,7 +352,7 @@ structure Liquidity where
   let progB ← tokenProgramAt progB0 11 tokenProg 12 progA
   SolanaM.require (← AccountView.isSigner user) Err.missingRequiredSignature
   checkPool pool progId
-  checkTokenProg tokenProg
+  checkLpTokenProg tokenProg
   requireRecorded pool auth offAuth
   requireRecorded pool mintA offMintA
   requireRecorded pool mintB offMintB
@@ -407,7 +432,7 @@ structure Liquidity where
   let userIn ← nextDistinct vaultOut
   let userOut ← nextDistinct userIn
   let progIn ← nextDistinct userOut
-  checkTokenOr2022Prog progIn
+  checkPoolTokenProg progIn
   let progOut0 ← AccountView.nextCursor progIn
   let progOut ← tokenProgramAt progOut0 9 progIn 9 progIn
   SolanaM.require (← AccountView.isSigner user) Err.missingRequiredSignature

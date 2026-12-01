@@ -16,6 +16,30 @@ A constant-product market (x · y = k) on Solana, **written in Lean 4** and comp
 > **Unaudited.** This is new code. It is tested in Agave's own runtime (below) but has not been audited.
 > Pools are permissionless: check the mint addresses of what you trade. Use only what you can afford to lose.
 
+## This fork: lean-token
+
+This fork lets a pool hold tokens of [lean-token](https://github.com/Seinarukiro2/lean-token), SPL Token
+written in Lean 4: the same instructions and account layouts under an address of its own. A swap between
+two of them runs no program that is not Lean.
+
+- **The program** takes lean-token wherever it takes SPL Token: for either token of a pool and for its LP
+  token (`checkPoolTokenProg`, `checkLpTokenProg` in [`LeanAmm/Program.lean`](LeanAmm/Program.lean)). It
+  knows lean-token by its address, so a build serves one deployment of it:
+  `scripts/lean-token-address.py <ADDRESS>` sets the address, then `make`. The address in the source is
+  the one the tests load lean-token at.
+- **The tests** (`make test`) run three more pairs through the life of a pool: lean-token with SPL Token,
+  two lean-token tokens, and the same with a lean-token LP token. 92 checks. They need lean-token's
+  program: a checkout of it built next to this one, or `LEAN_TOKEN_SO`.
+- **The page** trades lean-token tokens once `config.js` gives `leanToken`, the program's address. The
+  associated token account program serves SPL Token and Token-2022 only, so a lean-token account is one
+  derived from its owner with the mint as the seed. `tokens` in `config.js` names mints that Jupiter does
+  not list. [`web/test/lean-token.mjs`](web/test/lean-token.mjs) runs the page's transactions for a pair
+  of them on a local validator.
+- [`scripts/qed-sorry.sh`](scripts/qed-sorry.sh) deploys both programs and makes a pool of two lean-token
+  tokens, QED and SORRY, with one swap.
+
+lean-token is unaudited too.
+
 ## The program
 
 [`LeanAmm/Program.lean`](LeanAmm/Program.lean) starts from lean-svm's `Examples/Amm.lean` (Anatoly
