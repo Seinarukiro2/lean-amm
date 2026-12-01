@@ -6,7 +6,7 @@ A constant-product market (x · y = k) on Solana, **written in Lean 4** and comp
 - **0% platform fee.** Each pool's fee (0.01%, 0.05%, 0.3% or 1%, chosen when it opens) goes entirely to
   the people who provide its liquidity. Neither the program nor the page takes anything.
 - **No admin.** No key can change a pool, pause it, take a fee from it or take from it. Anyone can open a
-  pool for any two SPL Token or Token-2022 tokens.
+  pool for any two SPL Token, Token-2022 or [lean-token](https://github.com/Seinarukiro2/lean-token) tokens.
 - **Proven arithmetic.** Lean's kernel checks that a swap never lowers the pool's product, that a deposit
   pays for its shares and a withdrawal is paid no more than its shares are worth, so nothing a user does
   lowers what anyone else's share is worth.
@@ -44,6 +44,13 @@ Instructions (the layouts are in the file's header):
 The pool's authority is the address `["auth", pool, bump]` of the program; its vaults can be its
 associated token accounts; the LP mint is an SPL Token mint whose only minter is the authority.
 
+lean-token is SPL Token written in Lean 4: the same instructions and account layouts at
+`LeanysVzERLw5qxQQW9VBFPTgJ5syVdECkvY55pbjK9`. The program takes it wherever it takes SPL Token, for
+either token of a pool and for its LP token, so a swap between two lean-token tokens runs no program
+that is not Lean. It is unaudited and upgradeable; a pool of SPL Token or Token-2022 tokens never
+calls it. The associated token account program does not serve it, so its accounts, vaults included,
+are created directly.
+
 ## What is proven
 
 Two layers, both checked by Lean's kernel, with no `sorry`.
@@ -73,16 +80,16 @@ Lean checks by running compiled code rather than in the kernel alone (21 to 23 b
 words, listed as `_native.bv_decide.ax_*`).
 
 **Not proven, and tested instead:** the account checks (which accounts an instruction accepts), the token
-transfers (the SPL Token and Token-2022 programs are trusted), and the compilation to sBPF (lean-svm
+transfers (the SPL Token, Token-2022 and lean-token programs are trusted), and the compilation to sBPF (lean-svm
 validates its own translation). The tests below cover them, attacks included. None of this is an audit.
 
 ## Tests
 
 `make test` runs `build/lean_amm.so` in [LiteSVM](https://github.com/LiteSVM/litesvm) (Agave's runtime,
 with mainnet's features, so p-token as SPL Token, and the real Token-2022 and associated token account
-programs): 56 checks.
+programs; lean-token as it is on mainnet, `tests/fixtures/lean_token.so`): 92 checks.
 
-- The life of a pool for SPL Token, Token-2022 and mixed pairs: opening, the first deposit, a deposit
+- The life of a pool for SPL Token, Token-2022, lean-token and mixed pairs, and for a lean-token LP token: opening, the first deposit, a deposit
   that offers more of one side than the price asks, swaps both ways (each output compared with the formula
   to the unit, k checked after each), a withdrawal, everything withdrawn but the locked shares.
 - What must be refused: a vault that belongs to someone else, an authority that is not the program's (or
@@ -113,7 +120,7 @@ deploys (about 0.14 SOL of rent), and points the page at it. The wallet that dep
 authority; `solana program set-upgrade-authority <PROGRAM> --final` makes the program immutable.
 
 The build is reproducible: `make` from this commit gives `build/lean_amm.so` with SHA-256
-`8e54867311af9d39c2320516168743f976d965e6da00e604fca5ed9275566019` (19,256 bytes). To check a deployed
+`3ebad8b603d4afb2cc880e8a953408eadc0c940621116c5c52e6ecb15cf9b310` (19,752 bytes). To check a deployed
 program, `make onchain PROGRAM=<address>`: it builds from this commit (which checks every proof), dumps
 what runs at that address, and compares the two byte for byte (a program's account can be larger than its
 code; the rest must be zeros).
